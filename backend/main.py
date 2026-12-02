@@ -1,4 +1,5 @@
 from __future__ import annotations
+import asyncio
 import re
 import threading
 from contextlib import asynccontextmanager
@@ -14,6 +15,8 @@ from backend.exception.custom_exception import DocumentPortalException
 from backend.model.model import ChatRequest, ChatResponse, UploadResponse
 from backend.src.doc_chat.retrieval import ConversationalRAG
 from backend.src.doc_ingest.data_ingest import ChatIngestor
+from backend.guardrails.filter_chunks import filter_chunks
+from backend.guardrails.guardrails import REFUSAL, SecurityChecker
 from backend.utils.model_loader import ModelLoader
 from backend.utils.tracing import build_langfuse_handler, flush_langfuse
 from backend.utils.config_loader import load_config
@@ -34,6 +37,7 @@ CONFIG = load_config()
 RETRIEVER_CFG = CONFIG.get("retriever", {})
 MODEL_LOADER = ModelLoader()
 LANGFUSE_HANDLER = build_langfuse_handler(MODEL_LOADER.api_key_mgr)
+SECURITY = SecurityChecker()
 
 
 @asynccontextmanager
@@ -66,7 +70,11 @@ def _get_rag(session_id: str) -> ConversationalRAG:
     with _state_lock:
         rag = _rag_cache.get(session_id)
         if rag is None:
-            rag = ConversationalRAG(session_id=session_id, model_loader=MODEL_LOADER)
+            rag = ConversationalRAG(
+                session_id=session_id,
+                model_loader=MODEL_LOADER,
+                chunk_filter=filter_chunks,
+            )
             rag.load_retriever_from_faiss(
                 index_path=str(FAISS_DIR / session_id),
                 k=RETRIEVER_CFG.get("top_k", 5),
@@ -144,15 +152,21 @@ def upload(
 
 
 @app.post("/chat", response_model=ChatResponse)
-def chat(req: ChatRequest) -> ChatResponse:
+async def chat(req: ChatRequest) -> ChatResponse:
     _require_session(req.session_id)
-    rag = _get_rag(req.session_id)
+
+    if not await SECURITY.input_allowed(req.message):
+        log.warning("Input blocked by guardrails", session_id=req.session_id)
+        return ChatResponse(answer=REFUSAL)
+
+    rag = await asyncio.to_thread(_get_rag, req.session_id)
 
     with _state_lock:
         history = list(_histories.get(req.session_id, []))
 
     try:
-        answer = rag.invoke(
+        answer = await asyncio.to_thread(
+            rag.invoke,
             req.message,
             chat_history=history,
             callbacks=[LANGFUSE_HANDLER] if LANGFUSE_HANDLER else [],
@@ -160,6 +174,10 @@ def chat(req: ChatRequest) -> ChatResponse:
     except DocumentPortalException as e:
         log.error("Chat failed", session_id=req.session_id, error=str(e))
         raise HTTPException(status_code=500, detail="Failed to generate an answer")
+
+    if not await SECURITY.output_allowed(req.message, answer):
+        log.warning("Output blocked by guardrails", session_id=req.session_id)
+        answer = REFUSAL
 
     with _state_lock:
         msgs = _histories.setdefault(req.session_id, [])
