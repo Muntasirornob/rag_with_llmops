@@ -1,7 +1,7 @@
 import sys
 import os
 from operator import itemgetter
-from typing import List, Optional, Dict, Any
+from typing import Callable, List, Optional, Dict, Any
 
 from langchain_core.messages import BaseMessage
 from langchain_core.output_parsers import StrOutputParser
@@ -26,10 +26,12 @@ class ConversationalRAG:
         answer = rag.invoke("What is ...?", chat_history=[])
     """
 
-    def __init__(self, session_id: Optional[str], retriever=None, model_loader: Optional[ModelLoader] = None):
+    def __init__(self, session_id: Optional[str], retriever=None, model_loader: Optional[ModelLoader] = None,
+                 chunk_filter: Optional[Callable[[List[Any]], List[Any]]] = None):
         try:
             self.session_id = session_id
             self.model_loader = model_loader or ModelLoader()
+            self.chunk_filter = chunk_filter
 
             # Load LLM and prompts once
             self.llm = self._load_llm()
@@ -177,9 +179,9 @@ class ConversationalRAG:
                     "RAG chain not initialized. Call load_retriever_from_faiss() before invoke_with_contexts().", sys
                 )
             chat_history = chat_history or []
-            docs = (self.question_rewriter | self.retriever).invoke(
+            docs = self._filter_docs((self.question_rewriter | self.retriever).invoke(
                 {"input": user_input, "chat_history": chat_history}
-            )
+            ))
             answer = self.answer_chain.invoke(
                 {
                     "context": self._format_docs(docs),
@@ -207,9 +209,16 @@ class ConversationalRAG:
             log.error("Failed to load LLM", error=str(e))
             raise DocumentPortalException("LLM loading error in ConversationalRAG", sys)
 
+    def _filter_docs(self, docs):
+        return self.chunk_filter(docs) if self.chunk_filter else docs
+
     @staticmethod
     def _format_docs(docs) -> str:
-        return "\n\n".join(getattr(d, "page_content", str(d)) for d in docs)
+        parts = []
+        for d in docs:
+            source = (getattr(d, "metadata", None) or {}).get("source", "unknown")
+            parts.append(f'<untrusted_document source="{source}">\n{d.page_content}\n</untrusted_document>')
+        return "\n\n".join(parts)
 
     def _build_lcel_chain(self):
         try:
@@ -239,7 +248,7 @@ class ConversationalRAG:
             # 3) Full pipeline: rewrite -> retrieve -> answer
             self.chain = (
                 {
-                    "context": self.question_rewriter | self.retriever | self._format_docs,
+                    "context": self.question_rewriter | self.retriever | self._filter_docs | self._format_docs,
                     "input": itemgetter("input"),
                     "chat_history": itemgetter("chat_history"),
                 }
